@@ -632,6 +632,100 @@ def test_explicit_json_null_is_a_present_value(comparator):
         assert comparator.compare(null, null, rules).match is expected
 
 
+def test_required_paths_fail_on_two_empty_responses(comparator, mock_cel):
+    empty = make_response_case()
+    paths = ["$", "$.id", "$.items[*].id"]
+    rules = OperationRules(body={"field_rules": {
+        path: {"presence": "required", "expr": "a == b"} for path in paths
+    }})
+    differences = comparator.compare(empty, empty, rules).details["body"].differences
+    assert [(d.path, d.rule, d.target_a, d.target_b) for d in differences] == [
+        (path, "presence:required", "<missing>", "<missing>") for path in paths
+    ]
+    mock_cel.evaluate.assert_not_called()
+
+
+def test_optional_root_still_checks_explicit_children(comparator):
+    full = make_response_case(body={"items": [{"id": 1}, {"id": 2}], "secret": "token"})
+    empty = make_response_case()
+    rules = OperationRules(body={"field_rules": {
+        "$": {"predefined": "ignore"},
+        "$.items[*].id": {"presence": "optional"},
+        "$.id": {"presence": "required"},
+        "$.secret": {"presence": "forbidden"},
+    }})
+    for a, b in [(full, empty), (empty, full)]:
+        differences = comparator.compare(a, b, rules).details["body"].differences
+        assert [(d.path, d.rule) for d in differences] == [
+            ("$.id", "presence:required"), ("$.secret", "presence:forbidden"),
+        ]
+
+
+def test_missing_root_is_distinct_from_json_null(comparator):
+    null = make_response_case().model_copy(update={"json_body_state": "null"})
+    empty = make_response_case()
+    for presence in PresenceMode:
+        rules = OperationRules(body={"field_rules": {"$": {"presence": presence}}})
+        assert comparator.compare(empty, empty, rules).match is (presence != PresenceMode.REQUIRED)
+        for a, b in [(null, empty), (empty, null)]:
+            result = comparator.compare(a, b, rules)
+            if presence == PresenceMode.OPTIONAL:
+                assert result.match
+            else:
+                difference, = result.details["body"].differences
+                assert (difference.path, difference.rule) == ("$", f"presence:{presence.value}")
+
+
+def test_optional_parsed_root_still_checks_binary_rule(comparator):
+    parsed = make_response_case(body={"id": 1})
+    binary = make_response_case(body_base64="YQ==")
+    rules = OperationRules(body={"field_rules": {"$": {"presence": "optional"}},
+                                 "binary_rule": {"predefined": "binary_exact_match"}})
+    result = comparator.compare(parsed, binary, rules)
+    assert result.details["body"].match
+    assert result.details["binary_body"].differences[0].rule == "binary_presence"
+
+
+def test_raw_responses_use_the_binary_rule_but_an_empty_response_lacks_required_fields(comparator):
+    binary = make_response_case(body_base64="YQ==")
+    rules = OperationRules(body={"field_rules": {"$.id": {"presence": "required"}},
+                                 "binary_rule": {"predefined": "exact_match"}})
+    assert comparator.compare(binary, binary, rules).match
+    changed = make_response_case(body_base64="Yg==")
+    assert not comparator.compare(binary, changed, rules).details["binary_body"].match
+    diff, = comparator.compare(binary, make_response_case(), rules).details["body"].differences
+    assert (diff.path, diff.rule) == ("$.id", "presence:required")
+
+
+def test_default_body_presence_skips_unpaired_wildcards(comparator, monkeypatch):
+    def unexpected_expansion(*args):
+        raise AssertionError("an unpaired wildcard was expanded")
+
+    path = "$.rows[*].id"
+    monkeypatch.setattr(comparator._compile_jsonpath(path), "find", unexpected_expansion)
+    full, empty = make_response_case(body={"rows": [{"id": 1}]}), make_response_case()
+    fields = {path: {"presence": "optional"}}
+    result = comparator.compare(full, empty, OperationRules(body={"field_rules": fields}))
+    assert result.details["body"].differences[0].rule == "body_presence"
+    fields["$"] = {"presence": "optional"}
+    assert comparator.compare(full, empty, OperationRules(body={"field_rules": fields})).match
+
+
+def test_one_sided_rule_must_actually_select_root(comparator):
+    path = "$.id.`parent`"
+    empty = make_response_case()
+    rules = OperationRules(body={"field_rules": {path: {"predefined": "ignore"}}})
+    assert comparator.compare(make_response_case(body={"id": 1}), empty, rules).match
+    assert not comparator.compare(make_response_case(body={"other": 1}), empty, rules).match
+
+    rules = OperationRules(body={"field_rules": {path: {"presence": "required"}}})
+    result = comparator.compare(make_response_case(body={"id": 1}), empty, rules)
+    diff, = result.details["body"].differences
+    assert (diff.path, diff.rule, diff.target_a, diff.target_b) == (
+        path, "presence:required", "<has body>", "<missing>",
+    )
+
+
 def test_invalid_json_cannot_satisfy_a_json_field_rule(comparator):
     invalid = make_response_case(body_base64="eA==").model_copy(update={"json_body_state": "invalid"})
     field_rules = {"$": FieldRule(presence=PresenceMode.REQUIRED)}

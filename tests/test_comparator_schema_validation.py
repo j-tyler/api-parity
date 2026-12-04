@@ -412,6 +412,24 @@ def test_extra_field_rules_cover_only_selected_locations(list_comparator):
     assert not compare(a, b, {"$[*]": {"presence": "required"}}).match
 
 
+@pytest.mark.parametrize("path", ["$", "$.meta"])
+def test_optional_absent_container_with_schema_extras(tmp_path, mock_cel, comparison_library, path):
+    schema = {"type": "object", "properties": {"meta": {"type": "object"}}}
+    response = {"content": {"application/json": {"schema": schema}}}
+    spec = {"paths": {"/info": {"get": {"operationId": "info", "responses": {"200": response}}}}}
+    validator = SchemaValidator(tmp_path / "spec.json", source_bytes=json.dumps(spec).encode())
+    comparator = Comparator(mock_cel, comparison_library, validator)
+    rules = OperationRules(body={"field_rules": {path: {"presence": "optional"}}})
+    full = make_response(body={"meta": {"tag": 1}})
+    missing = make_response(body=None if path == "$" else {})
+    for a, b in [(full, missing), (missing, full)]:
+        assert comparator.compare(a, b, rules, "info").match
+
+    differing = make_response(body={"meta": {"tag": 2}})
+    diff, = comparator.compare(full, differing, rules, "info").details["extra_fields"].differences
+    assert (diff.path, diff.rule) == ("$.meta.tag", "extra_field_equality")
+
+
 def test_grouping_preserves_presence_and_value_evidence(list_comparator):
     a = [{"etag": None}, {"etag": "A"}, {"etag": None}, {"etag": "C"}]
     b = [{}, {"etag": "B"}, {}, {"etag": "D"}]

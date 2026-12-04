@@ -88,11 +88,26 @@ schema supplied with `--spec`.
 
 ### JSON null, empty bodies, and malformed JSON
 
-The four bytes `null` are a present JSON value. They satisfy a nullable schema
-and participate in root (`$`) field rules. A response carrying `null` on one
-target and an empty body on the other produces a mismatch. A null and a
-non-null body also produce a mismatch by default. An explicit rule on `$`
-controls that comparison. Two empty HTTP 204 responses can still match.
+By default, a parsed body on only one target produces a mismatch. To accept
+a `200` with JSON on target A and an empty `501` on target B, configure the
+status and body rules together.
+
+```json
+{
+  "status_code": {"expr": "a == b || (a == 200.0 && b == 501.0)"},
+  "body": {"field_rules": {"$": {"presence": "optional", "predefined": "exact_match"}}}
+}
+```
+
+This compares the two bodies for equality whenever both are present. Use
+`{"predefined": "ignore"}` on `$` to accept differences in their values as
+well. Additional field rules still apply. For example, making `$.id` required
+reports a missing ID even when both responses have empty bodies.
+
+The four bytes `null` are a present JSON value and can satisfy a nullable
+schema. By default, JSON null differs from both an empty body and a non-null
+body. A rule on `$` controls the comparison. Two empty HTTP 204 responses
+match unless a comparison rule requires a body or field.
 
 If an applicable schema or a JSON field rule needs a response advertised as
 JSON and parsing fails, the comparison reports `invalid_json`, even if both
@@ -129,8 +144,9 @@ this accepts different valid timestamps and ignores an internal ID:
 
 Explicit rules retain their usual presence and value checks. Other extra fields
 still use the default. Ignoring an entire object or array also ignores its
-contents. A presence check on a declared container still allows its extra fields
-to be compared.
+contents. When a declared optional container exists on only one target,
+its absence also covers any undeclared fields inside it. When it exists on
+both targets, its extra fields are compared as usual.
 
 For default comparisons, repeated array differences are grouped by field and by
 presence or value failure. In `diff.json`, `path` and the two target values show

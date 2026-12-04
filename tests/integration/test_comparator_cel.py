@@ -868,6 +868,25 @@ class TestFullResponseComparison:
         # Body comparison result still exists but wasn't the cause
         assert "status_code" in result.details
 
+    @pytest.mark.parametrize("path, root_rule", [
+        ("$", {"presence": "optional", "predefined": "exact_match"}),
+        ("($)", {"predefined": "ignore"}),
+    ])
+    def test_allowed_status_pair_with_optional_body(self, comparator, path, root_rule):
+        status_rule = FieldRule(expr="a == 200.0 && b == 501.0")
+        rules = OperationRules(status_code=status_rule, body={"field_rules": {path: root_rule}})
+        for left, right in [({"id": 1}, None), (None, {"error": "unsupported"})]:
+            a = make_response_case(status_code=200, body=left)
+            b = make_response_case(status_code=501, body=right)
+            assert comparator.compare(a, b, rules).match
+            default = comparator.compare(a, b, OperationRules(status_code=status_rule))
+            assert default.details["status_code"].match
+            assert default.details["body"].differences[0].rule == "body_presence"
+            assert comparator.compare(b, a, rules).mismatch_type == MismatchType.STATUS_CODE
+        a = make_response_case(status_code=200, body={"id": 1})
+        b = make_response_case(status_code=501, body={"id": 2})
+        assert comparator.compare(a, b, rules).match is (root_rule["predefined"] == "ignore")
+
     def test_multiple_rules_all_checked(self, comparator):
         """Multiple rules are all evaluated."""
         response_a = make_response_case(

@@ -15,9 +15,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from jsonpath_ng import parse as jsonpath_parse
-from jsonpath_ng.jsonpath import Child, DatumInContext, Fields, Index, JSONPath, Slice
+from jsonpath_ng.jsonpath import Child, DatumInContext, Descendants, Fields, Index, JSONPath, Slice
 from jsonpath_ng.exceptions import JsonPathLexerError, JsonPathParserError
+from jsonpath_ng.parser import JsonPathParser
 
 from api_parity.cel_evaluator import CELEvaluator, CELEvaluationError, CELSubprocessError
 from api_parity.models import (
@@ -80,6 +80,41 @@ class _NotFound:
 NOT_FOUND = _NotFound()
 
 
+class _BodyIndex(Index):
+    def find(self, datum: Any) -> list[DatumInContext]:
+        try:
+            return super().find(datum)
+        except (IndexError, KeyError, TypeError):
+            # The index is out of range or this branch has no such subscript.
+            return []
+
+
+class _BodySlice(Slice):
+    def find(self, datum: Any) -> list[DatumInContext]:
+        try:
+            return super().find(datum)
+        except TypeError:
+            # jsonpath-ng tries len() on some scalars, including nonzero floats.
+            return []
+
+
+class _BodyPathParser(JsonPathParser):
+    """Guard each subscript so a nonmatching branch can't discard valid sibling matches."""
+
+    def p_idx(self, p):
+        "idx : NUMBER"
+        p[0] = _BodyIndex(p[1])
+
+    def p_slice_any(self, p):
+        "slice : '*'"
+        p[0] = _BodySlice()
+
+    def p_slice(self, p):
+        """slice : maybe_int ':' maybe_int
+                 | maybe_int ':' maybe_int ':' maybe_int"""
+        p[0] = _BodySlice(*p[1::2])
+
+
 _EXACT_RULES = {
     "exact_match": "a == b",
     "both_null_or_equal": "(a == null && b == null) || (a != null && b != null && a == b)",
@@ -90,6 +125,22 @@ _EXACT_RULES = {
 class _RuledLocations:
     selected: set[FieldLocation] = field(default_factory=set)
     ignored_containers: set[FieldLocation] = field(default_factory=set)
+
+
+def _body_matches(query: JSONPath, body: Any) -> dict[JSONPath, DatumInContext]:
+    # JSONPath '$' would even match the missing sentinel if it were passed to find().
+    if body is NOT_FOUND:
+        return {}
+    return {m.full_path: m for m in query.find(body) if m is not None}
+
+
+def _matched_value(match: DatumInContext | None, other_body: Any) -> Any:
+    if match is None:
+        return NOT_FOUND
+    if other_body is NOT_FOUND and match.context is None:
+        # A root presence failure should not copy the entire payload into diff.json.
+        return "<has body>"
+    return match.value
 
 
 def _match_location(match: DatumInContext) -> FieldLocation | None:
@@ -299,7 +350,7 @@ class Comparator:
                 details=details,
             )
 
-        # Phase 3: Compare body (only for JSON responses)
+        # Phase 3: Compare parsed response bodies and configured field presence.
         covered = _RuledLocations() if (extra_fields_a or extra_fields_b) and rules.body and rules.body.field_rules else None
         body_result = self._compare_body(
             response_a, response_b, rules.body, covered,
@@ -604,41 +655,62 @@ class Comparator:
         covered: _RuledLocations | None = None,
     ) -> ComponentResult:
         """Compare parsed values, including a present null, using the configured rules."""
-        body_a, body_b = response_a.body, response_b.body
+        field_rules = body_rules.field_rules if body_rules else {}
         invalid_a = response_a.json_body_state == "invalid"
         invalid_b = response_b.json_body_state == "invalid"
-        if (invalid_a or invalid_b) and body_rules and body_rules.field_rules:
+        if (invalid_a or invalid_b) and field_rules:
             return ComponentResult(match=False, differences=[FieldDifference(
                 path="$", target_a="<invalid JSON>" if invalid_a else "<not checked>",
                 target_b="<invalid JSON>" if invalid_b else "<not checked>", rule="invalid_json",
             )])
 
-        present_a = body_a is not None or response_a.json_body_state == "null"
-        present_b = body_b is not None or response_b.json_body_state == "null"
-        if not present_a and not present_b:
+        missing_a = response_a.body is None and response_a.json_body_state != "null"
+        missing_b = response_b.body is None and response_b.json_body_state != "null"
+        body_a = NOT_FOUND if missing_a else response_a.body
+        body_b = NOT_FOUND if missing_b else response_b.body
+        if response_a.body_base64 is not None and response_b.body_base64 is not None:
+            # Both targets supplied raw payloads. Their content uses the binary rule.
             return ComponentResult(match=True, differences=[])
-        if present_a != present_b:
-            return ComponentResult(match=False, differences=[FieldDifference(
-                path="$", target_a="<has body>" if present_a else "<no body>",
-                target_b="<has body>" if present_b else "<no body>", rule="body_presence",
-            )])
 
-        field_rules = body_rules.field_rules if body_rules else {}
-        different_nullness = (body_a is None) != (body_b is None)
-        # Use the actual JSONPath matches so any rule selecting the root can decide.
-        if different_nullness and field_rules and covered is None:
+        default_difference = None
+        if missing_a != missing_b:
+            default_difference = FieldDifference(
+                path="$", target_a="<no body>" if missing_a else "<has body>",
+                target_b="<no body>" if missing_b else "<has body>", rule="body_presence",
+            )
+            # A rule on a descendant cannot waive root parity. Avoid expanding a large
+            # one-sided document when the result is already known.
+            if not any(self._can_select_root(path) for path in field_rules):
+                return ComponentResult(match=False, differences=[default_difference])
+        elif (body_a is None) != (body_b is None):
+            default_difference = FieldDifference(
+                path="$", target_a="<JSON null>" if body_a is None else "<non-null body>",
+                target_b="<JSON null>" if body_b is None else "<non-null body>", rule="body_null_parity",
+            )
+        # An explicit rule selecting the root owns its presence and value comparison.
+        if default_difference and field_rules and covered is None:
             covered = _RuledLocations()
         differences: list[FieldDifference] = []
         for jsonpath, rule in field_rules.items():
             path_differences = self._compare_jsonpath(body_a, body_b, jsonpath, rule, covered)
             differences.extend(path_differences)
 
-        if different_nullness and (covered is None or () not in covered.selected):
-            differences.insert(0, FieldDifference(
-                path="$", target_a="<JSON null>" if body_a is None else "<non-null body>",
-                target_b="<JSON null>" if body_b is None else "<non-null body>", rule="body_null_parity",
-            ))
+        if default_difference and (covered is None or () not in covered.selected):
+            if missing_a != missing_b:
+                return ComponentResult(match=False, differences=[default_difference])
+            differences.insert(0, default_difference)
         return ComponentResult(match=len(differences) == 0, differences=differences)
+
+    def _can_select_root(self, path: str) -> bool:
+        try:
+            query = self._compile_jsonpath(path)
+        except JSONPathError:
+            return False
+        while isinstance(query, (Child, Descendants)):
+            query = query.right
+        # A field or subscript always selects a child. Other operators may return
+        # the root (e.g. a parent or union), so inspect their actual matches.
+        return not isinstance(query, (Fields, Index, Slice))
 
     def _compare_binary_body(
         self,
@@ -721,6 +793,8 @@ class Comparator:
         query: JSONPath, body_a: Any, body_b: Any,
     ) -> tuple[int, int] | None:
         """An optional leaf can be absent even when its containing array has changed size."""
+        if body_a is NOT_FOUND or body_b is NOT_FOUND:
+            return None
         while isinstance(query, Child):
             if query.right == Slice():
                 lengths = {m.full_path: len(m.value) for m in query.left.find(body_a)
@@ -760,19 +834,25 @@ class Comparator:
     ) -> list[FieldDifference]:
         try:
             query = self._compile_jsonpath(jsonpath)
-        except JSONPathError as e:
+            if (body_a is NOT_FOUND or body_b is NOT_FOUND) and rule.presence == PresenceMode.OPTIONAL:
+                if not self._can_select_root(jsonpath):
+                    return []
+            a = _body_matches(query, body_a)
+            b = _body_matches(query, body_b)
+        except (JSONPathError, NotImplementedError, ValueError) as e:
             return [FieldDifference(path=jsonpath, target_a="<error>", target_b="<error>",
-                                    rule=f"jsonpath_error: {e}")]
-
-        a = {match.full_path: match for match in query.find(body_a)}
-        b = {match.full_path: match for match in query.find(body_b)}
+                                    rule=f"jsonpath_error: {str(e) or 'unsupported JSONPath operator'}")]
         if covered is not None:
-            for matches in (a, b):
+            for matches, other_body in ((a, body_b), (b, body_a)):
                 for match in matches.values():
                     location = _match_location(match)
                     if location is not None:
                         covered.selected.add(location)
-                        if rule.predefined == "ignore" and isinstance(match.value, (list, dict)):
+                        if isinstance(match.value, (list, dict)) and (
+                            rule.predefined == "ignore"
+                            or (rule.presence == PresenceMode.OPTIONAL and _value_at(other_body, location) is NOT_FOUND)
+                        ):
+                            # A missing optional container also has no comparable extra fields below it.
                             covered.ignored_containers.add(location)
         counts = None
         if rule.presence == PresenceMode.OPTIONAL:
@@ -790,8 +870,8 @@ class Comparator:
         # Single-location failures keep the configured query as their diagnostic path.
         # Two singleton results at different locations still need separate presence checks.
         if max(len(a), len(b)) <= 1 and (not a or not b or a.keys() == b.keys()) and counts is None:
-            value_a = next(iter(a.values())).value if a else NOT_FOUND
-            value_b = next(iter(b.values())).value if b else NOT_FOUND
+            value_a = _matched_value(next(iter(a.values()), None), body_b)
+            value_b = _matched_value(next(iter(b.values()), None), body_a)
             diff = self._compare_single_field(jsonpath, value_a, value_b, rule)
             return [diff] if diff else []
 
@@ -799,14 +879,15 @@ class Comparator:
             other = b.pop(path, None)
             if other is None and counts is not None and self._outside_array(match, body_b):
                 continue
-            value_b = NOT_FOUND if other is None else other.value
-            diff = self._compare_single_field(str(path), match.value, value_b, rule)
+            diff = self._compare_single_field(
+                str(path), _matched_value(match, body_b), _matched_value(other, body_a), rule,
+            )
             if diff:
                 differences.append(diff)
         for path, match in b.items():
             if counts is not None and self._outside_array(match, body_a):
                 continue
-            diff = self._compare_single_field(str(path), NOT_FOUND, match.value, rule)
+            diff = self._compare_single_field(str(path), NOT_FOUND, _matched_value(match, body_a), rule)
             if diff:
                 differences.append(diff)
         return differences
@@ -1035,7 +1116,7 @@ class Comparator:
         # Use cache for compiled paths
         if path not in self._jsonpath_cache:
             try:
-                self._jsonpath_cache[path] = jsonpath_parse(path)
+                self._jsonpath_cache[path] = _BodyPathParser().parse(path)
             except (JsonPathParserError, JsonPathLexerError) as e:
                 # JsonPathParserError: invalid JSONPath syntax
                 # JsonPathLexerError: non-printable or unexpected characters in path
