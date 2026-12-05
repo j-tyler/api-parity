@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
+import yaml
 
 from api_parity.comparator import Comparator
 from api_parity.executor import Executor
@@ -85,6 +86,48 @@ def make_response(status_code=200, body=None, headers=None):
         body=body,
         elapsed_ms=10.0,
     )
+
+
+def test_required_field_on_empty_responses_uses_each_status_declaration(tmp_path, mock_cel, comparison_library):
+    bodyless = {"description": "Empty response"}
+    json_response = {"description": "JSON response", "content": {"application/json": {}}}
+    responses = {
+        "200": json_response, "4XX": bodyless,
+        403: json_response,  # Numeric keys also occur in YAML specs.
+        "404": {"$ref": "#/components/responses/Empty"},
+        "502": {"$ref": "#/components/responses/Unknown"},
+        "default": json_response,
+    }
+    spec = {
+        "openapi": "3.0.3",
+        "components": {"responses": {"Empty": bodyless}},
+        "paths": {
+            "/items": {
+                "get": {"operationId": "items", "responses": responses},
+                "head": {"operationId": "headItems", "responses": {"200": json_response}},
+            },
+            "/other": {"get": {"operationId": "other", "responses": {"default": bodyless}}},
+        },
+    }
+    validator = SchemaValidator(tmp_path / "spec.yaml", source_bytes=yaml.safe_dump(spec).encode())
+    comparator = Comparator(mock_cel, comparison_library, validator)
+    rules = OperationRules(status_code={"expr": "true"}, body={"field_rules": {"$.id": {"presence": "required"}}})
+    for op, left, right, match in [
+        ("items", 404, 404, True), ("items", 404, 409, True), ("items", 204, 404, True),
+        ("items", 200, 200, False), ("items", 200, 404, False), ("items", 404, 403, False),
+        ("items", 503, 503, False), ("items", 502, 502, False), ("unknown", 404, 404, False),
+        ("other", 404, 500, True), ("headItems", 200, 200, True),
+    ]:
+        result = comparator.compare(make_response(left), make_response(right), rules, op)
+        assert result.match is match, (op, left, right)
+        if not match:
+            diff, = result.details["body"].differences
+            assert (diff.path, diff.rule) == ("$.id", "presence:required")
+
+    empty = make_response(404)
+    for present in (make_response(404, {"error": "missing"}), empty.model_copy(update={"json_body_state": "null"})):
+        assert not comparator.compare(present, present, rules, "items").match
+        assert not comparator.compare(present, empty, rules, "items").match
 
 
 # =============================================================================
@@ -410,6 +453,24 @@ def test_extra_field_rules_cover_only_selected_locations(list_comparator):
     assert not compare(a, b, rules).match
     assert compare(a, b, {"$[*]": {"predefined": "ignore"}}).match
     assert not compare(a, b, {"$[*]": {"presence": "required"}}).match
+
+
+@pytest.mark.parametrize("path", ["$", "$.meta"])
+def test_optional_absent_container_with_schema_extras(tmp_path, mock_cel, comparison_library, path):
+    schema = {"type": "object", "properties": {"meta": {"type": "object"}}}
+    response = {"content": {"application/json": {"schema": schema}}}
+    spec = {"paths": {"/info": {"get": {"operationId": "info", "responses": {"200": response}}}}}
+    validator = SchemaValidator(tmp_path / "spec.json", source_bytes=json.dumps(spec).encode())
+    comparator = Comparator(mock_cel, comparison_library, validator)
+    rules = OperationRules(body={"field_rules": {path: {"presence": "optional"}}})
+    full = make_response(body={"meta": {"tag": 1}})
+    missing = make_response(body=None if path == "$" else {})
+    for a, b in [(full, missing), (missing, full)]:
+        assert comparator.compare(a, b, rules, "info").match
+
+    differing = make_response(body={"meta": {"tag": 2}})
+    diff, = comparator.compare(full, differing, rules, "info").details["extra_fields"].differences
+    assert (diff.path, diff.rule) == ("$.meta.tag", "extra_field_equality")
 
 
 def test_grouping_preserves_presence_and_value_evidence(list_comparator):

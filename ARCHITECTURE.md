@@ -200,6 +200,8 @@ class Comparator:
         response_b: ResponseCase,
         rules: OperationRules,
         operation_id: str | None = None,
+        *,
+        request_method: str | None = None,
     ) -> ComparisonResult: ...
 ```
 
@@ -545,7 +547,13 @@ JSON file referenced by runtime config.
 
 **Presence modes:** `parity` (default), `required`, `forbidden`, `optional`
 
-**Body rules:** Only apply to 2xx JSON responses. Use `binary_rule` for non-JSON.
+**Body rules** apply after the schema, status, and header checks pass. Parsed
+JSON, XML, and text participate in field rules. Body presence defaults to parity.
+An explicit rule on `$` can allow one target to omit the body. In that case,
+descendant `parity` and `optional` checks skip the pair. Explicit `required`
+and `forbidden` checks still run. When both responses are empty, required fields
+fail unless HTTP or the selected OpenAPI response for each target specifies no
+content. Two raw binary payloads use `binary_rule`.
 
 ---
 

@@ -122,6 +122,8 @@ class ResponseSchema:
 
 # Indexed by declared media range, with parameter-specific variants first.
 _ResponseContent = dict[str, list[tuple[dict[str, str], ResponseSchema | None]]]
+# Keep the empty-schema fallback distinguishable from a declared empty Response Object.
+_UNRESOLVED_REF: dict[str, Any] = {}
 
 
 def _media_parameters(content_type: str) -> dict[str, str]:
@@ -254,7 +256,8 @@ class _DocumentReferences:
         self.dialect_boundaries = {}
         self.targets = {}
         self.missing: set[str] = set()
-        self.operations = build_operation_index(spec)
+        self.operation_methods: dict[str, str] = {}
+        self.operations = build_operation_index(spec, methods=self.operation_methods)
         self.response_roots = list(self.response_schemas()) if self.uses_json_schema_dialect else []
         if self.uses_json_schema_dialect:
             roots = list(spec.get("components", {}).get("schemas", {}).values())
@@ -325,7 +328,7 @@ class _DocumentReferences:
                 schema = self.registry.resolver(base).lookup(ref).contents
             except Unresolvable:
                 self.missing.add(ref)
-                schema = {}
+                schema = _UNRESOLVED_REF
                 break
             # OpenAPI 3.1 schema references keep adjacent validation keywords.
             if isinstance(schema, dict) and "$ref" in schema and len(schema) > 1 and self.ref_siblings_apply(schema):
@@ -387,7 +390,7 @@ def missing_response_references(spec: dict) -> list[str]:
     return sorted(check_response_contract(spec).missing)
 
 
-def build_operation_index(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def build_operation_index(spec: dict[str, Any], *, methods: dict[str, str] | None = None) -> dict[str, dict[str, Any]]:
     """Build operationId -> operation definition index from an OpenAPI spec.
 
     Scans all paths × methods once at init time so callers can do O(1) lookups
@@ -395,6 +398,7 @@ def build_operation_index(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
     Args:
         spec: Parsed OpenAPI specification dict.
+        methods: Optional operationId to HTTP method mapping to populate during the same scan.
 
     Returns:
         Dict mapping operationId strings to their operation definition dicts.
@@ -411,6 +415,8 @@ def build_operation_index(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
             op_id = operation.get("operationId")
             if op_id is not None:
                 index[op_id] = operation
+                if methods is not None:
+                    methods[op_id] = method_or_key.upper()
     return index
 
 
@@ -446,7 +452,7 @@ class SchemaValidator:
         """
         self._spec_path = spec_path
         self._spec: dict[str, Any] = {}
-        self._schema_cache: dict[tuple[str, int], _ResponseContent] = {}
+        self._schema_cache: dict[tuple[str, int], _ResponseContent | None] = {}
 
         try:
             self.source_bytes = spec_path.read_bytes() if source_bytes is None else source_bytes
@@ -776,15 +782,27 @@ class SchemaValidator:
         """
         return self._get_response_schema(operation_id, status_code, content_type) is not None
 
-    def _get_response_schema(
-        self, operation_id: str, status_code: int, content_type: str | None,
-    ) -> ResponseSchema | None:
+    def operation_method(self, operation_id: str) -> str | None:
+        return self._references.operation_methods.get(operation_id)
+
+    def declares_no_content(self, operation_id: str, status_code: int) -> bool:
+        """True only when the selected response declares no representations."""
+        return self._response_content(operation_id, status_code) == {}
+
+    def _response_content(self, operation_id: str, status_code: int) -> _ResponseContent | None:
         # Cache only declared variants. Arbitrary wire types and parameters must
         # not grow the cache or change the choice for a subsequent response.
         key = (operation_id, status_code)
         if key not in self._schema_cache:
             self._schema_cache[key] = self._extract_response_content(operation_id, status_code)
-        content = self._schema_cache[key]
+        return self._schema_cache[key]
+
+    def _get_response_schema(
+        self, operation_id: str, status_code: int, content_type: str | None,
+    ) -> ResponseSchema | None:
+        content = self._response_content(operation_id, status_code)
+        if not content:
+            return None
         content_type = "application/json" if content_type is None else content_type
         media = content_type.partition(";")[0].strip().lower()
         major, slash, subtype = media.partition("/")
@@ -806,12 +824,12 @@ class SchemaValidator:
                 return schema
         return None
 
-    def _extract_response_content(self, operation_id: str, status_code: int) -> _ResponseContent:
-        """Index schemas for the selected status by media range and parameters."""
+    def _extract_response_content(self, operation_id: str, status_code: int) -> _ResponseContent | None:
+        """Index declared media. An empty map means no content, None means unknown."""
         # Find the operation by operationId
         operation = self._find_operation(operation_id)
         if operation is None:
-            return {}
+            return None
 
         # Get responses for this operation
         responses = operation.get("responses", {})
@@ -820,33 +838,33 @@ class SchemaValidator:
         # This matches how servers route responses: most specific wins, then class-level
         # fallback, then catch-all default. Changing order would cause schema mismatches
         # when specs define both specific codes and wildcards.
-        status_str = str(status_code)
-        response_def = responses.get(status_str)
+        response_def = responses.get(str(status_code), responses.get(status_code))
         if response_def is None:
             wildcard = f"{status_code // 100}XX"
             response_def = responses.get(wildcard)
         if response_def is None:
             response_def = responses.get("default")
 
-        if response_def is None:
-            return {}
-
-        # Handle $ref if present
         response_def = self._references.resolve(response_def)
+        if not isinstance(response_def, dict) or response_def is _UNRESOLVED_REF or "$ref" in response_def:
+            return None
+        representations = response_def.get("content", {})
+        if not isinstance(representations, dict) or (not representations and "schema" in response_def):
+            # A Swagger 2 response can declare a body through its top-level schema.
+            return None
 
         content: _ResponseContent = {}
-        if isinstance(response_def, dict):
-            for declared, representation in response_def.get("content", {}).items():
-                media = declared.partition(";")[0].strip().lower()
-                schema = representation.get("schema")
-                entry = None
-                if schema is not None:
-                    resolved = self._references.resolve(schema)
-                    entry = ResponseSchema(
-                        schema=schema, allows_extra_fields=self._allows_additional_properties(resolved),
-                        media_range=media,
-                    )
-                content.setdefault(media, []).append((_media_parameters(declared), entry))
+        for declared, representation in representations.items():
+            media = declared.partition(";")[0].strip().lower()
+            schema = representation.get("schema")
+            entry = None
+            if schema is not None:
+                resolved = self._references.resolve(schema)
+                entry = ResponseSchema(
+                    schema=schema, allows_extra_fields=self._allows_additional_properties(resolved),
+                    media_range=media,
+                )
+            content.setdefault(media, []).append((_media_parameters(declared), entry))
         for variants in content.values():
             variants.sort(key=lambda variant: len(variant[0]), reverse=True)
         return content

@@ -156,6 +156,24 @@ class TestWildcardPaths:
         assert result.details["body"].match is True
 
 
+@pytest.mark.parametrize("selector, expected", [("[-2]", [10]), ("[*]", [10, 20])])
+def test_unindexable_branches_keep_valid_sibling_matches(comparator, selector, expected):
+    full = make_response_case(body={"rows": [
+        {"values": {}}, {"values": 0.25}, {"values": []}, {"values": [10, 20]},
+    ]})
+    rules = OperationRules(body={"field_rules": {
+        "$": {"presence": "optional"}, "$.rows[*].values" + selector: {"presence": "forbidden"},
+    }})
+    result = comparator.compare(full, make_response_case(), rules)
+    failures = [d for d in result.details["body"].differences if d.rule == "presence:forbidden"]
+    assert [d.target_a for d in failures] == expected
+
+
+def test_out_of_range_index_is_absent_in_each_response(comparator):
+    rules = OperationRules(body={"field_rules": {"$[-2]": {"presence": "forbidden"}}})
+    assert comparator.compare(make_response_case(body={"id": 1}), make_response_case(body=[1]), rules).match
+
+
 class TestJSONPathErrors:
     """Tests for JSONPath error handling."""
 
