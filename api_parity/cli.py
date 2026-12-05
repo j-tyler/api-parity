@@ -2113,7 +2113,7 @@ def _run_stateless_explore(
             rules = get_operation_rules(comparison_rules, case.operation_id)
 
             # Compare responses (with operation_id for schema validation)
-            result = comparator.compare(response_a, response_b, rules, case.operation_id)
+            result = comparator.compare(response_a, response_b, rules, case.operation_id, request_method=case.method)
 
             if result.match:
                 stats.matches += 1
@@ -2311,11 +2311,12 @@ def _run_stateful_explore(
                 """Compare responses after each step; return False to stop on mismatch."""
                 nonlocal mismatch_found
                 step_idx = len(step_diffs)
-                op_id = chain.steps[step_idx].request_template.operation_id
+                request = chain.steps[step_idx].request_template
+                op_id = request.operation_id
                 step_ops.append(op_id)
 
                 rules = get_operation_rules(comparison_rules, op_id)
-                result = comparator.compare(response_a, response_b, rules, op_id)
+                result = comparator.compare(response_a, response_b, rules, op_id, request_method=request.method)
                 step_diffs.append(result)
 
                 if not result.match:
@@ -2407,7 +2408,7 @@ def _run_stateful_explore(
 
                     # Compare responses
                     rules = get_operation_rules(comparison_rules, case.operation_id)
-                    result = comparator.compare(response_a, response_b, rules, case.operation_id)
+                    result = comparator.compare(response_a, response_b, rules, case.operation_id, request_method=case.method)
 
                     if result.match:
                         stats.total_cases += 1
@@ -2823,7 +2824,7 @@ def _replay_stateless_bundle(
 
         # Compare using the bundle's original schema when available.
         rules = get_operation_rules(comparison_rules, case.operation_id)
-        result = comparator.compare(response_a, response_b, rules, case.operation_id)
+        result = comparator.compare(response_a, response_b, rules, case.operation_id, request_method=case.method)
 
         # Classify outcome
         reason = _record_session_replay(stats, bundle.bundle_path.name, [(response_a, response_b)], 0)
@@ -2903,10 +2904,11 @@ def _replay_chain_bundle(
         def on_step(response_a, response_b) -> bool:
             nonlocal mismatch_found
             step_idx = len(step_diffs)
-            op_id = chain.steps[step_idx].request_template.operation_id
+            request = chain.steps[step_idx].request_template
+            op_id = request.operation_id
 
             rules = get_operation_rules(comparison_rules, op_id)
-            result = comparator.compare(response_a, response_b, rules, op_id)
+            result = comparator.compare(response_a, response_b, rules, op_id, request_method=request.method)
             step_diffs.append(result)
 
             for side, response in enumerate((response_a, response_b)):

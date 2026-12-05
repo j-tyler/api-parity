@@ -131,6 +131,27 @@ def test_schema_and_extra_field_failures_survive_replay(tmp_path, replay_env, ch
     assert replay(config, source, tmp_path / "fixed")["now_match"] == 1
 
 
+@pytest.mark.parametrize("chain", [False, True])
+def test_replay_applies_required_fields_to_the_returned_status(tmp_path, replay_env, chain):
+    config, bodies, send = replay_env
+    spec = write_spec(tmp_path / "spec.json")
+    document = json.loads(spec.read_bytes())
+    document["paths"]["/items"]["get"]["responses"]["404"] = {"description": "No content"}
+    spec.write_text(json.dumps(document))
+    source = tmp_path / "source"
+    make_bundle(source, spec, bodies, chain=chain)
+    spec.unlink()
+    (tmp_path / "rules.json").write_text(json.dumps({"default_rules": {
+        "body": {"field_rules": {"$.id": {"presence": "required"}}},
+    }}))
+    send.side_effect = None
+    for status, outcome in [(200, "different_mismatch"), (404, "now_match")]:
+        send.return_value = ResponseCase(status_code=status, elapsed_ms=1)
+        summary = replay(config, source, tmp_path / str(status))
+        assert summary[outcome] == 1
+        assert summary["errors"] == 0
+
+
 def test_merged_bundles_use_their_own_contracts(tmp_path, replay_env):
     config, bodies, _ = replay_env
     integer_spec = write_spec(tmp_path / "integer.json")

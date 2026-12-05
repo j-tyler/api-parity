@@ -127,11 +127,11 @@ class _RuledLocations:
     ignored_containers: set[FieldLocation] = field(default_factory=set)
 
 
-def _body_matches(query: JSONPath, body: Any) -> dict[JSONPath, DatumInContext]:
+def _body_matches(query: JSONPath, body: Any, *, root_only: bool) -> dict[JSONPath, DatumInContext]:
     # JSONPath '$' would even match the missing sentinel if it were passed to find().
     if body is NOT_FOUND:
         return {}
-    return {m.full_path: m for m in query.find(body) if m is not None}
+    return {m.full_path: m for m in query.find(body) if m is not None and (not root_only or m.context is None)}
 
 
 def _matched_value(match: DatumInContext | None, other_body: Any) -> Any:
@@ -285,6 +285,8 @@ class Comparator:
         response_b: ResponseCase,
         rules: OperationRules,
         operation_id: str | None = None,
+        *,
+        request_method: str | None = None,
     ) -> ComparisonResult:
         """Compare two responses according to the given rules.
 
@@ -293,6 +295,7 @@ class Comparator:
             response_b: Response from target B.
             rules: Comparison rules to apply.
             operation_id: Optional operationId for schema validation lookup.
+            request_method: HTTP method for content semantics. Defaults to the operation's method when known.
 
         Returns:
             ComparisonResult with match status and details.
@@ -353,7 +356,7 @@ class Comparator:
         # Phase 3: Compare parsed response bodies and configured field presence.
         covered = _RuledLocations() if (extra_fields_a or extra_fields_b) and rules.body and rules.body.field_rules else None
         body_result = self._compare_body(
-            response_a, response_b, rules.body, covered,
+            response_a, response_b, rules.body, covered, operation_id=operation_id, request_method=request_method,
         )
         details["body"] = body_result
 
@@ -647,12 +650,23 @@ class Comparator:
 
         return ComponentResult(match=len(differences) == 0, differences=differences)
 
+    def _expects_no_content(self, status: int, operation_id: str | None, method: str | None) -> bool:
+        if method == "HEAD" or 100 <= status < 200 or status in (204, 205, 304):
+            return True
+        if method == "CONNECT" and 200 <= status < 300:
+            return True
+        return (self._schema_validator is not None and operation_id is not None
+                and self._schema_validator.declares_no_content(operation_id, status))
+
     def _compare_body(
         self,
         response_a: ResponseCase,
         response_b: ResponseCase,
         body_rules: BodyRules | None,
-        covered: _RuledLocations | None = None,
+        covered: _RuledLocations | None,
+        *,
+        operation_id: str | None,
+        request_method: str | None,
     ) -> ComponentResult:
         """Compare parsed values, including a present null, using the configured rules."""
         field_rules = body_rules.field_rules if body_rules else {}
@@ -671,6 +685,15 @@ class Comparator:
         if response_a.body_base64 is not None and response_b.body_base64 is not None:
             # Both targets supplied raw payloads. Their content uses the binary rule.
             return ComponentResult(match=True, differences=[])
+
+        empty_a = missing_a and response_a.body_base64 is None
+        empty_b = missing_b and response_b.body_base64 is None
+        if empty_a and empty_b and field_rules:
+            method = request_method.upper() if request_method else None
+            if method is None and self._schema_validator is not None and operation_id is not None:
+                method = self._schema_validator.operation_method(operation_id)
+            if all(self._expects_no_content(r.status_code, operation_id, method) for r in (response_a, response_b)):
+                return ComponentResult(match=True, differences=[])
 
         default_difference = None
         if missing_a != missing_b:
@@ -692,7 +715,9 @@ class Comparator:
             covered = _RuledLocations()
         differences: list[FieldDifference] = []
         for jsonpath, rule in field_rules.items():
-            path_differences = self._compare_jsonpath(body_a, body_b, jsonpath, rule, covered)
+            path_differences = self._compare_jsonpath(
+                body_a, body_b, jsonpath, rule, covered, one_empty=empty_a != empty_b,
+            )
             differences.extend(path_differences)
 
         if default_difference and (covered is None or () not in covered.selected):
@@ -830,15 +855,19 @@ class Comparator:
 
     def _compare_jsonpath(
         self, body_a: Any, body_b: Any, jsonpath: str, rule: FieldRule,
-        covered: _RuledLocations | None = None,
+        covered: _RuledLocations | None, *, one_empty: bool,
     ) -> list[FieldDifference]:
         try:
             query = self._compile_jsonpath(jsonpath)
-            if (body_a is NOT_FOUND or body_b is NOT_FOUND) and rule.presence == PresenceMode.OPTIONAL:
-                if not self._can_select_root(jsonpath):
-                    return []
-            a = _body_matches(query, body_a)
-            b = _body_matches(query, body_b)
+            # A missing document has no children to compare for parity. A query
+            # that also selects the root still owns that root's presence check.
+            unpaired = body_a is NOT_FOUND or body_b is NOT_FOUND
+            root_only = unpaired and (rule.presence == PresenceMode.OPTIONAL
+                                      or (one_empty and rule.presence == PresenceMode.PARITY))
+            if root_only and not self._can_select_root(jsonpath):
+                return []
+            a = _body_matches(query, body_a, root_only=root_only)
+            b = _body_matches(query, body_b, root_only=root_only)
         except (JSONPathError, NotImplementedError, ValueError) as e:
             return [FieldDifference(path=jsonpath, target_a="<error>", target_b="<error>",
                                     rule=f"jsonpath_error: {str(e) or 'unsupported JSONPath operator'}")]

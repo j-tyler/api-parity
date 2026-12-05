@@ -1,5 +1,7 @@
 """Unit tests for Comparator body comparison and presence modes."""
 
+import pytest
+
 from api_parity.models import BodyRules, FieldRule, MismatchType, OperationRules, PresenceMode
 from tests.conftest import make_response_case
 
@@ -650,6 +652,7 @@ def test_optional_root_still_checks_explicit_children(comparator):
     empty = make_response_case()
     rules = OperationRules(body={"field_rules": {
         "$": {"predefined": "ignore"},
+        "$.items[*]": {"predefined": "exact_match"},
         "$.items[*].id": {"presence": "optional"},
         "$.id": {"presence": "required"},
         "$.secret": {"presence": "forbidden"},
@@ -659,6 +662,21 @@ def test_optional_root_still_checks_explicit_children(comparator):
         assert [(d.path, d.rule) for d in differences] == [
             ("$.id", "presence:required"), ("$.secret", "presence:forbidden"),
         ]
+
+
+@pytest.mark.parametrize("method, status, expects_match", [
+    ("GET", 103, True), ("DELETE", 204, True), ("POST", 205, True), ("GET", 304, True),
+    ("HEAD", 200, True), ("head", 404, True), ("CONNECT", 200, True),
+    ("CONNECT", 403, False), ("GET", 200, False), ("GET", 404, False),
+])
+def test_required_field_on_two_empty_http_responses(comparator, method, status, expects_match):
+    empty = make_response_case(status_code=status)
+    rules = OperationRules(body={"field_rules": {"$.id": {"presence": "required"}}})
+    result = comparator.compare(empty, empty, rules, request_method=method)
+    assert result.match is expects_match
+    if not expects_match:
+        diff, = result.details["body"].differences
+        assert (diff.path, diff.rule) == ("$.id", "presence:required")
 
 
 def test_missing_root_is_distinct_from_json_null(comparator):
@@ -684,6 +702,9 @@ def test_optional_parsed_root_still_checks_binary_rule(comparator):
     result = comparator.compare(parsed, binary, rules)
     assert result.details["body"].match
     assert result.details["binary_body"].differences[0].rule == "binary_presence"
+    fields = {"$": {"presence": "optional"}, "$.id": {"predefined": "exact_match"}}
+    diff, = comparator.compare(parsed, binary, OperationRules(body={"field_rules": fields})).details["body"].differences
+    assert (diff.path, diff.rule) == ("$.id", "presence:parity")
 
 
 def test_raw_responses_use_the_binary_rule_but_an_empty_response_lacks_required_fields(comparator):
@@ -709,6 +730,8 @@ def test_default_body_presence_skips_unpaired_wildcards(comparator, monkeypatch)
     assert result.details["body"].differences[0].rule == "body_presence"
     fields["$"] = {"presence": "optional"}
     assert comparator.compare(full, empty, OperationRules(body={"field_rules": fields})).match
+    fields[path] = {"predefined": "exact_match"}
+    assert comparator.compare(full, empty, OperationRules(body={"field_rules": fields})).match
 
 
 def test_one_sided_rule_must_actually_select_root(comparator):
@@ -724,6 +747,13 @@ def test_one_sided_rule_must_actually_select_root(comparator):
     assert (diff.path, diff.rule, diff.target_a, diff.target_b) == (
         path, "presence:required", "<has body>", "<missing>",
     )
+
+    fields = {"$": {"presence": "optional"}, "$..id.`parent`": {"presence": "parity"}}
+    rules = OperationRules(body={"field_rules": fields})
+    assert comparator.compare(make_response_case(body={"nested": {"id": 1}}), empty, rules).match
+    mixed = make_response_case(body={"id": 1, "nested": {"id": 2}})
+    diff, = comparator.compare(mixed, empty, rules).details["body"].differences
+    assert (diff.path, diff.rule) == ("$..id.`parent`", "presence:parity")
 
 
 def test_invalid_json_cannot_satisfy_a_json_field_rule(comparator):
